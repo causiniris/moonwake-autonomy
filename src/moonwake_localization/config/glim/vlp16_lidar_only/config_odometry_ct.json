@@ -1,7 +1,7 @@
 {
   "odometry_estimation": {
     "so_name": "libodometry_estimation_ct.so",
-    "ivox_resolution": 1.0,
+    "ivox_resolution": 0.25,
     "ivox_min_points_dist": 0.1,
     "ivox_lru_thresh": 200,
     "max_correspondence_distance": 2.0,
@@ -13,6 +13,6 @@
     "isam2_relinearize_skip": 1,
     "isam2_relinearize_thresh": 0.1,
     "compute_covs": false,
-    "num_threads": 4
+    "num_threads": 1
   }
 }
