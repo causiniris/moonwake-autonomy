@@ -122,7 +122,7 @@ source install/setup.bash
 ros2 launch moonwake_localization glim_vlp16_lidar_only.launch.py
 ```
 
-启动文件使用 `config/glim/vlp16_lidar_only/` 中的独立配置：采用 GLIM 的 CT LiDAR-only 里程计，关闭子图和全局建图中的 IMU 因子，并将点云输入设为 `/velodyne_points`。`RELIABLE / VOLATILE` 订阅 QoS 对应此前观测到的 Velodyne 发布端；更换驱动配置后应重新核对。
+启动文件使用 `config/glim/vlp16_lidar_only/` 中的独立配置。GLIM 使用 CT LiDAR-only 里程计和逐点时间去畸变，关闭子图和全局建图中的 IMU 因子，并订阅 `/velodyne_points`。当前 VLP-16 配置使用 0.25 m 的 iVox 体素和 30 个协方差近邻。预处理和里程计使用单线程，便于复现同包调参结果。更换驱动配置后，应重新核对发布端与 `RELIABLE / VOLATILE` 订阅 QoS 的兼容性。
 
 此版本 GLIM 仍会建立一个未使用的 IMU 订阅，配置中的 `/moonwake_unused_imu` 是占位话题，不表示需要接入 IMU。`velodyne` 暂时作为位姿和点云坐标系，不代表已经完成雷达到船体的外参标定。
 
