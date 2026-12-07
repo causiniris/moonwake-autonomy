@@ -26,6 +26,14 @@ install(TARGETS pointcloud_preflight_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
+install(PROGRAMS scripts/glim_tuner
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+install(FILES scripts/glim_tuner_core.py scripts/glim_tuner_live.py scripts/glim_tuner_plot.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 install(DIRECTORY config launch
   DESTINATION share/${PROJECT_NAME}
 )

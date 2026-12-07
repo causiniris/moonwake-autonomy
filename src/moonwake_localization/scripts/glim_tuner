@@ -1,0 +1,917 @@
+#!/usr/bin/env python3
+"""Desktop parameter editor and experiment viewer for online and offline GLIM."""
+
+import codecs
+import os
+import signal
+import sys
+from math import sqrt
+from pathlib import Path
+from uuid import uuid4
+
+import yaml
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
+from PyQt5.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
+from PyQt5.QtGui import QTextCursor
+from PyQt5.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter, QTabWidget, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
+from rclpy.exceptions import InvalidTopicNameException
+from rclpy.validate_full_topic_name import validate_full_topic_name
+
+from glim_tuner_core import (
+    CPU_MODULES, ODOMETRY_LABELS, PARAMETERS, Config, LiveInput,
+    load_bag, load_graph, new_run, online_arguments, parameter_value, poses, read_json,
+    replay_arguments, trajectory_metrics, write_json,
+)
+from glim_tuner_live import LiveMonitor
+from glim_tuner_plot import COLORS, Plot
+
+
+INPUT_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, InvalidTopicNameException, yaml.YAMLError)
+STATUS = {"running": "已启动", "complete": "已完成", "stopped": "已停止", "failed": "失败"}
+WINDOW_TITLE = "GLIM调参台"
+DEFAULT_WINDOW_SIZE = (1240, 835)
+DEFAULT_FONT_SIZE = 16
+STYLE = """
+QMainWindow, QWidget#Page { background: #f2f6fa; color: #20364c; }
+QWidget#Sidebar, QGroupBox { background: #fcfdff; }
+QWidget#Sidebar { border-right: 1px solid #dce5ed; }
+QLabel#Title { font-weight: 700; color: #162e47; }
+QLabel#Heading { font-weight: 700; color: #203b56; }
+QLabel#Meta { color: #526c82; }
+QLabel#Status { color: #174967; background: #e4eef6; padding: 8px 12px; border-radius: 6px; }
+QGroupBox { border: 1px solid #dce5ed; border-radius: 7px; margin-top: 13px; padding: 13px 9px 6px; }
+QGroupBox::title { subcontrol-origin: margin; left: 11px; padding: 0 4px; font-weight: 700; }
+QPushButton { background: #ffffff; border: 1px solid #c8d7e4; border-radius: 6px; padding: 7px 11px; color: #234663; }
+QPushButton:hover { background: #ebf4fb; border-color: #779fbc; }
+QPushButton:disabled { color: #7890a3; background: #edf2f6; border-color: #dce5ed; }
+QPushButton#Primary { font-weight: 700; color: white; background: #176b89; border-color: #176b89; padding: 8px 16px; }
+QPushButton#Primary:hover { background: #125875; }
+QPushButton#Primary:disabled { background: #7798aa; border-color: #7798aa; }
+QComboBox, QLineEdit, QPlainTextEdit, QSpinBox { background: #ffffff; border: 1px solid #c8d7e4; border-radius: 5px; padding: 5px 7px; }
+QLineEdit:focus, QSpinBox:focus { border-color: #2c7998; }
+QListWidget, QTableWidget { background: #ffffff; alternate-background-color: #f5f8fb; border: 1px solid #dce5ed; border-radius: 5px; }
+QListWidget::item { padding: 8px 7px; }
+QListWidget::item:selected { background: #dceef7; color: #163955; }
+QTabWidget::pane { border: 1px solid #dce5ed; border-radius: 6px; background: white; }
+QTabBar::tab { padding: 9px 15px; color: #45637c; }
+QTabBar::tab:selected { background: #ffffff; color: #115d7b; font-weight: 700; }
+QHeaderView::section { background: #e7eff6; color: #365672; border: 0; padding: 7px; }
+QScrollArea { border: 0; background: white; }
+"""
+
+
+def text_label(text="", name="Meta", wrap=False):
+    label = QLabel(text)
+    label.setObjectName(name)
+    label.setWordWrap(wrap)
+    return label
+
+
+def action(label, callback, primary=False):
+    button = QPushButton(label)
+    button.setObjectName("Primary" if primary else "Secondary")
+    button.clicked.connect(callback)
+    return button
+
+
+class Tuner(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(WINDOW_TITLE)
+        self.font_pixels = None
+        self.resize(*DEFAULT_WINDOW_SIZE)
+        self.setMinimumSize(870, 600)
+        self.template = Path(get_package_share_directory("moonwake_localization")) / "config/glim/vlp16_lidar_only"
+        upstream_template = Path(get_package_share_directory("glim")) / "config"
+        self.presets = {
+            "vlp16": (self.template, {}),
+            "lio_cpu": (upstream_template, CPU_MODULES),
+            "lio_gpu": (upstream_template, {}),
+        }
+        self.glim_bin = Path(get_package_prefix("glim_ros")) / "lib/glim_ros"
+        self.output = Path.cwd() / "rosbag2_glim_tuning"
+        self.folder = None
+        self.reference = None
+        self.run_folder = None
+        self.run_metadata = None
+        self.imported = set()
+        self.fields = {}
+        self.config = None
+        self.graph_points = {}
+        self.graph_factors = []
+        self.selected_node = None
+        self.stop_requested = False
+        self.close_after_stop = False
+        self.log_file = None
+        self.log_decoder = None
+        self.live_monitor = None
+        self.pending_run = None
+        self.live_poll = QTimer(self, interval=35)
+        self.live_poll.timeout.connect(self.poll_online)
+        self.live_refresh = QTimer(self, interval=500)
+        self.live_refresh.timeout.connect(self.update_online)
+
+        self.process = QProcess(self)
+        self.process.setProcessChannelMode(QProcess.MergedChannels)
+        self.process.readyReadStandardOutput.connect(self.drain_log)
+        self.process.started.connect(self.process_started)
+        self.process.finished.connect(self.finished)
+        self.process.errorOccurred.connect(self.process_error)
+
+        layout = QHBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        splitter = QSplitter()
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self.sidebar())
+        splitter.addWidget(self.main_area())
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([240, 990])
+        layout.addWidget(splitter)
+        window = QWidget()
+        window.setLayout(layout)
+        window.setObjectName("Page")
+        self.setCentralWidget(window)
+
+        self.config_path.setText(str(self.template))
+        self.output_path.setText(str(self.output))
+        self.load_template()
+        self.refresh_runs()
+        self.status.setText("选择录包回放，或切换到在线 ROS 2 订阅雷达点云。")
+        self.resize_fonts(self.size())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.centralWidget() is not None:
+            self.resize_fonts(event.size())
+
+    def resize_fonts(self, size):
+        width, height = DEFAULT_WINDOW_SIZE
+        scale = sqrt(size.width() * size.height() / (width * height))
+        pixels = min(22, max(14, round(DEFAULT_FONT_SIZE * scale)))
+        if pixels == self.font_pixels:
+            return
+        self.font_pixels = pixels
+        scale = pixels / DEFAULT_FONT_SIZE
+        self.setStyleSheet(f"""
+            QWidget {{ font-size: {pixels}px; }}
+            QLabel#Title {{ font-size: {round(29 * scale)}px; }}
+            QLabel#Heading {{ font-size: {round(18 * scale)}px; }}
+            QGroupBox {{ margin-top: {round(13 * scale)}px; padding-top: {round(13 * scale)}px; }}
+            QLineEdit#LidarImuTransform {{ min-width: {round(294 * scale)}px; }}
+        """)
+        self.metrics.verticalHeader().setDefaultSectionSize(round(31 * scale))
+        self.metrics.setFixedHeight(round(176 * scale))
+
+    def sidebar(self):
+        pane = QWidget()
+        pane.setObjectName("Sidebar")
+        pane.setMinimumWidth(195)
+        pane.setMaximumWidth(350)
+        layout = QVBoxLayout(pane)
+        layout.setContentsMargins(17, 21, 15, 17)
+        layout.addWidget(text_label("运行记录", "Heading"))
+        self.run_list = QListWidget()
+        self.run_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.run_list.setTextElideMode(Qt.ElideRight)
+        self.run_list.setAlternatingRowColors(True)
+        self.run_list.currentItemChanged.connect(self.select_run)
+        layout.addWidget(self.run_list, 1)
+        layout.addWidget(action("打开已有结果…", self.import_run))
+        self.reference_button = action("设为对照", self.set_reference)
+        self.reference_button.setEnabled(False)
+        layout.addWidget(self.reference_button)
+        self.reuse_button = action("用此轮参数", self.reuse_config)
+        self.reuse_button.setEnabled(False)
+        layout.addWidget(self.reuse_button)
+        return pane
+
+    def main_area(self):
+        pane = QWidget()
+        pane.setObjectName("Page")
+        layout = QVBoxLayout(pane)
+        layout.setContentsMargins(22, 16, 22, 15)
+        layout.setSpacing(10)
+        layout.addWidget(text_label(WINDOW_TITLE, "Title"))
+        self.status = text_label("", "Status", True)
+        layout.addWidget(self.status)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.run_tab(), "参数与运行")
+        self.tabs.addTab(self.result_tab(), "轨迹对比")
+        self.tabs.addTab(self.graph_tab(), "因子图")
+        self.logs = QPlainTextEdit()
+        self.logs.setReadOnly(True)
+        self.logs.setMaximumBlockCount(3500)
+        self.tabs.addTab(self.logs, "运行日志")
+        self.tabs.currentChanged.connect(self.fit_current_plot)
+        layout.addWidget(self.tabs, 1)
+        return pane
+
+    def path_row(self, field, label_text, on_change):
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(field, 1)
+        row.addWidget(action("浏览…", lambda: self.browse(field, label_text, on_change)))
+        field.editingFinished.connect(on_change)
+        wrapper = QWidget()
+        wrapper.setLayout(row)
+        return wrapper
+
+    def run_tab(self):
+        pane = QWidget()
+        layout = QVBoxLayout(pane)
+        layout.setContentsMargins(12, 6, 12, 10)
+        inputs = QGroupBox("实验输入")
+        form = QFormLayout(inputs)
+        self.input_mode = QComboBox()
+        self.input_mode.addItems(["录包回放", "在线 ROS 2"])
+        form.addRow("输入模式", self.input_mode)
+        self.preset = QComboBox()
+        self.preset.addItem("VLP-16 LiDAR-only（CT）", "vlp16")
+        self.preset.addItem("LiDAR + IMU（CPU）", "lio_cpu")
+        self.preset.addItem("LiDAR + IMU（GPU）", "lio_gpu")
+        self.preset.addItem("自定义配置", "custom")
+        form.addRow("算法模式", self.preset)
+        self.bag_path = QLineEdit()
+        self.bag_path.setPlaceholderText("选择含 metadata.yaml 的 rosbag2 目录")
+        self.config_path = QLineEdit()
+        self.output_path = QLineEdit()
+        self.run_name = QLineEdit()
+        self.run_name.setPlaceholderText("自动命名")
+        bag_input = self.path_row(self.bag_path, "选择录包目录", self.inspect_bag)
+        form.addRow("录包目录", bag_input)
+        self.online_topic, self.online_qos, points_input = self.topic_row("/velodyne_points")
+        self.imu_topic, self.imu_qos, imu_input = self.topic_row("/imu/data")
+        form.addRow("点云话题", points_input)
+        form.addRow("IMU 话题", imu_input)
+        self.online_viewer = QCheckBox("打开 GLIM 实时三维窗口")
+        form.addRow("三维预览", self.online_viewer)
+        form.addRow("配置模板", self.path_row(self.config_path, "选择 GLIM 配置目录", self.load_template))
+        form.addRow("结果目录", self.path_row(self.output_path, "选择结果父目录", self.change_output))
+        form.addRow("运行名称", self.run_name)
+        range_input = QWidget()
+        range_row = QHBoxLayout(range_input)
+        range_row.setContentsMargins(0, 0, 0, 0)
+        self.offset = QLineEdit("0")
+        self.duration = QLineEdit("0")
+        for field, name in ((self.offset, "起始偏移（秒）"), (self.duration, "处理时长（秒，0 为全段）")):
+            range_row.addWidget(text_label(name))
+            range_row.addWidget(field)
+        form.addRow("回放范围", range_input)
+        self.bag_info = text_label("", wrap=True)
+        form.addRow("输入状态", self.bag_info)
+        layout.addWidget(inputs)
+
+        self.parameter_tabs = QTabWidget()
+        layout.addWidget(self.parameter_tabs, 1)
+        controls = QHBoxLayout()
+        controls.addWidget(action("恢复模板值", self.load_template))
+        controls.addStretch(1)
+        self.stop_button = action("停止并保存", self.stop_run)
+        self.stop_button.setEnabled(False)
+        controls.addWidget(self.stop_button)
+        self.restart_button = action("应用参数并重启", self.restart_online, primary=True)
+        controls.addWidget(self.restart_button)
+        self.run_button = action("运行离线回放", self.start_run, primary=True)
+        controls.addWidget(self.run_button)
+        layout.addLayout(controls)
+
+        def update_input_rows():
+            online = self.input_mode.currentIndex() == 1
+            imu_required = self.config is not None and self.config.requires_imu
+            for field, visible in ((bag_input, not online), (range_input, not online),
+                                   (imu_input, imu_required), (self.online_viewer, online)):
+                form.labelForField(field).setVisible(visible)
+                field.setVisible(visible)
+            self.online_qos.setVisible(online)
+            self.imu_qos.setVisible(online)
+            self.run_button.setText("开始在线建图" if online else "运行离线回放")
+            self.inspect_bag()
+
+        self.update_input_rows = update_input_rows
+        self.restart_button.hide()
+        self.preset.currentIndexChanged.connect(self.select_preset)
+        self.input_mode.currentIndexChanged.connect(update_input_rows)
+        update_input_rows()
+        return pane
+
+    def topic_row(self, placeholder):
+        field = QLineEdit()
+        field.setPlaceholderText(placeholder)
+        field.editingFinished.connect(self.inspect_bag)
+        qos = QComboBox()
+        qos.addItem("QoS · Reliable", "reliable")
+        qos.addItem("QoS · Best effort", "best_effort")
+        qos.addItem("QoS · 系统默认", "system_default")
+        pane = QWidget()
+        row = QHBoxLayout(pane)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(field, 1)
+        row.addWidget(qos)
+        return field, qos, pane
+
+    def result_tab(self):
+        pane = QWidget()
+        layout = QVBoxLayout(pane)
+        self.result_title = text_label("选择一次已完成的运行", "Heading")
+        layout.addWidget(self.result_title)
+        self.comparison_info = text_label("", wrap=True)
+        layout.addWidget(self.comparison_info)
+        self.live_info = text_label("", wrap=True)
+        self.live_info.hide()
+        layout.addWidget(self.live_info)
+        self.metrics = QTableWidget(4, 3)
+        self.metrics.setVerticalHeaderLabels(["导出位姿数", "首尾位置差", "最大单帧位移", "累计轨迹长度"])
+        self.metrics.setHorizontalHeaderLabels(["当前前端", "当前全局", "对照全局"])
+        self.metrics.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.metrics.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.metrics.setAlternatingRowColors(True)
+        layout.addWidget(self.metrics)
+        row = QHBoxLayout()
+        row.addWidget(text_label("轨迹俯视（米）", "Heading"))
+        row.addStretch(1)
+        for name, title in (("odometry", "当前前端"), ("optimized", "当前全局"), ("reference", "对照全局")):
+            label = text_label("● " + title)
+            label.setStyleSheet(f"color: {COLORS[name]}")
+            row.addWidget(label)
+        self.view_map = action("打开 GLIM 地图", self.open_viewer)
+        self.view_map.setEnabled(False)
+        row.addWidget(self.view_map)
+        self.live_fit = QCheckBox("自动适应")
+        self.live_fit.setChecked(True)
+        self.live_fit.hide()
+        row.addWidget(self.live_fit)
+        row.addWidget(action("适应窗口", lambda: self.trajectory.fit()))
+        layout.addLayout(row)
+        self.trajectory = Plot()
+        layout.addWidget(self.trajectory, 1)
+        return pane
+
+    def graph_tab(self):
+        pane = QWidget()
+        layout = QVBoxLayout(pane)
+        controls = QHBoxLayout()
+        controls.addWidget(text_label("匹配因子图", "Heading"))
+        controls.addStretch(1)
+        controls.addWidget(text_label("子图编号最小间隔"))
+        self.minimum_gap = QSpinBox()
+        self.minimum_gap.setRange(1, 10000)
+        self.minimum_gap.setValue(5)
+        self.minimum_gap.valueChanged.connect(lambda _value: self.render_graph())
+        controls.addWidget(self.minimum_gap)
+        controls.addWidget(action("适应窗口", lambda: self.factor_plot.fit()))
+        layout.addLayout(controls)
+        self.graph_info = text_label("选择包含 graph.txt 的结果。", wrap=True)
+        layout.addWidget(self.graph_info)
+        self.factor_plot = Plot()
+        self.factor_plot.selected.connect(self.pick_submap)
+        layout.addWidget(self.factor_plot, 1)
+        self.factor_info = text_label("点击子图查看连接。滚轮缩放，拖动平移。", wrap=True)
+        layout.addWidget(self.factor_info)
+        return pane
+
+    def browse(self, field, caption, on_change):
+        start = Path(field.text()).expanduser() if field.text() else Path.cwd()
+        directory = QFileDialog.getExistingDirectory(self, caption, str(start if start.exists() else start.parent))
+        if directory:
+            field.setText(directory)
+            on_change()
+
+    def change_output(self):
+        if self.output_path.text().strip():
+            self.output = Path(self.output_path.text()).expanduser().resolve()
+            self.refresh_runs(self.folder)
+
+    def select_preset(self):
+        preset = self.presets.get(self.preset.currentData())
+        if preset:
+            self.config_path.setText(str(preset[0]))
+        self.load_template()
+
+    def load_template(self):
+        try:
+            path = Path(self.config_path.text()).expanduser().resolve()
+            preset = self.presets.get(self.preset.currentData())
+            if preset and path != preset[0].resolve():
+                self.preset.blockSignals(True)
+                self.preset.setCurrentIndex(self.preset.findData("custom"))
+                self.preset.blockSignals(False)
+                preset = None
+            config = Config(path, preset[1] if preset else None)
+        except INPUT_ERRORS as error:
+            self.status.setText(f"配置模板无法读取。{error}")
+            self.config = None
+            self.run_button.setEnabled(False)
+            self.update_input_rows()
+            return
+        self.config = config
+        self.run_button.setEnabled(self.run_folder is None)
+        self.online_topic.setText(config.ros.get("points_topic", ""))
+        self.imu_topic.setText(config.ros.get("imu_topic", ""))
+        for field, key in ((self.online_qos, "points_qos"), (self.imu_qos, "imu_qos")):
+            qos = config.ros.get(key, {})
+            profile = qos.get("profile", "sensor_data")
+            default = {"sensor_data": "best_effort", "system_default": "system_default"}.get(profile, "reliable")
+            field.setCurrentIndex(max(0, field.findData(qos.get("reliability", default))))
+        previous = self.parameter_tabs.currentWidget()
+        previous_group = previous.objectName() if previous else "config_preprocess"
+        self.parameter_tabs.clear()
+        self.fields.clear()
+        target_index = 0
+        for group, (title, _, parameters) in PARAMETERS.items():
+            body = QWidget()
+            form = QFormLayout(body)
+            if group == "config_odometry":
+                form.addRow("当前模块", text_label(ODOMETRY_LABELS.get(config.odometry, config.odometry), wrap=True))
+            if group == "config_sensors" and self.preset.currentData() in ("lio_cpu", "lio_gpu"):
+                form.addRow(text_label("将预设里的 IMU 外参替换为设备标定结果。", wrap=True))
+            for spec in parameters:
+                if not config.requires_imu and (spec.key.startswith("imu_") or spec.key in (
+                        "T_lidar_imu", "acc_scale", "publish_imu2lidar", "base_frame_id")):
+                    continue
+                value = config.values[group].get(spec.key)
+                if isinstance(value, bool):
+                    field = QCheckBox("开启")
+                    field.setChecked(value)
+                elif spec.choices and isinstance(value, str):
+                    field = QComboBox()
+                    field.addItems(spec.choices)
+                    if field.findText(value) < 0:
+                        field.addItem(value)
+                    field.setCurrentText(value)
+                elif spec.key == "T_lidar_imu":
+                    field = QLineEdit(" ".join(map(str, value)) if isinstance(value, list) else "")
+                    field.setPlaceholderText("x y z qx qy qz qw")
+                    field.setObjectName("LidarImuTransform")
+                elif isinstance(value, (str, int, float)):
+                    field = QLineEdit(str(value))
+                    field.setMaximumWidth(165)
+                else:
+                    continue
+                field.setToolTip(spec.description)
+                self.fields[group, spec] = (field, value)
+                row = QHBoxLayout()
+                row.addWidget(field)
+                row.addWidget(text_label(spec.description, wrap=True), 1)
+                form.addRow(spec.key, row)
+            scroll = QScrollArea()
+            scroll.setObjectName(group)
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(body)
+            index = self.parameter_tabs.addTab(scroll, title)
+            if group == previous_group:
+                target_index = index
+        self.parameter_tabs.setCurrentIndex(target_index)
+        self.status.setText("已加载配置模板。每轮会保存一份独立的参数快照。")
+        self.update_input_rows()
+
+    def sensor_topics(self):
+        points = self.online_topic.text().strip()
+        validate_full_topic_name(points)
+        imu = self.imu_topic.text().strip() if self.config.requires_imu else None
+        if imu is not None:
+            validate_full_topic_name(imu)
+            if imu == points:
+                raise ValueError("IMU 与点云需要使用不同话题。")
+        return points, imu
+
+    def chosen_bag(self):
+        return load_bag(self.bag_path.text(), *self.sensor_topics())
+
+    def inspect_bag(self):
+        if self.input_mode.currentIndex() == 1:
+            self.bag_info.setText("沿用当前终端的 ROS 2 域。开始后显示传感器连接情况。")
+            return
+        if self.config is None or not self.bag_path.text().strip():
+            self.bag_info.clear()
+            return
+        try:
+            bag = self.chosen_bag()
+            imu = f"  ·  {bag.imu_topic}：{bag.imu_count:,} 条" if bag.imu_topic else ""
+            self.bag_info.setText(f"{bag.topic}：{bag.count:,} 帧{imu}  ·  {bag.duration:.2f} 秒")
+        except INPUT_ERRORS as error:
+            self.bag_info.setText(f"无法读取录包。{error}")
+
+    def parameter_edits(self):
+        edits = {}
+        for (group, spec), (field, original) in self.fields.items():
+            if isinstance(field, QCheckBox):
+                typed = field.isChecked()
+            elif isinstance(field, QComboBox):
+                typed = field.currentText()
+            else:
+                typed = field.text()
+            value = parameter_value(spec, original, typed)
+            if value != original:
+                edits.setdefault(group, {})[spec.key] = value
+        preprocess = self.config.values["config_preprocess"] | edits.get("config_preprocess", {})
+        if preprocess["distance_far_thresh"] <= preprocess["distance_near_thresh"]:
+            raise ValueError("远距门限必须大于近距门限。")
+        return edits
+
+    def prepare_run(self):
+        if self.config is None or not self.output_path.text().strip():
+            raise ValueError("请选择配置模板和结果目录。")
+        offset = duration = 0.0
+        if self.input_mode.currentIndex() == 1:
+            topic, imu = self.sensor_topics()
+            source = LiveInput(topic, self.online_qos.currentData(), self.online_viewer.isChecked(),
+                               imu, self.imu_qos.currentData() if imu else None)
+        else:
+            if not self.bag_path.text().strip():
+                raise ValueError("请选择录包目录。")
+            source = self.chosen_bag()
+            offset, duration = float(self.offset.text()), float(self.duration.text())
+            if not 0 <= offset <= source.duration or not 0 <= duration < float("inf"):
+                raise ValueError("回放偏移应在录包范围内，时长应为非负数。")
+            if source.duration > 0 and offset >= source.duration:
+                raise ValueError("起始偏移到达了录包末尾。")
+        output = Path(self.output_path.text()).expanduser().resolve()
+        return output, self.config, source, self.parameter_edits(), self.run_name.text().strip(), offset, duration
+
+    def start_run(self):
+        if self.run_folder is not None:
+            return
+        try:
+            self.launch_run(*self.prepare_run())
+        except INPUT_ERRORS as error:
+            self.status.setText(f"运行未启动。{error}")
+
+    def restart_online(self):
+        if self.live_monitor is None or self.stop_requested:
+            return
+        try:
+            self.pending_run = self.prepare_run()
+        except INPUT_ERRORS as error:
+            self.status.setText(f"参数未应用。{error}")
+            return
+        self.stop_run()
+
+    def launch_run(self, output, config, source, edits, name, offset, duration):
+        folder, metadata = new_run(output, config, source, edits, name, offset, duration)
+        log = (folder / "glim.log").open("wb")
+        self.output = output
+        self.run_folder, self.run_metadata = folder, metadata
+        self.log_file = log
+        self.log_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.stop_requested = False
+        self.run_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        self.input_mode.setEnabled(False)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("ROS_LOG_DIR", str(folder / "ros_logs"))
+        if isinstance(source, LiveInput):
+            node_name = f"glim_tuner_{uuid4().hex}"
+            metadata.update(ros_node=f"/{node_name}", ros_domain=env.value("ROS_DOMAIN_ID", "0"))
+            try:
+                self.live_monitor = LiveMonitor(source, node_name)
+            except Exception as error:
+                self.finalize("failed", f"ROS 2 在线监视启动失败。{error}")
+                return
+            executable, arguments = "glim_rosnode", online_arguments(folder, node_name)
+            self.restart_button.setEnabled(True)
+            self.restart_button.show()
+            self.run_button.hide()
+            self.live_poll.start()
+            self.live_refresh.start()
+            self.status.setText(f"在线建图  ·  {metadata['label']}  ·  {source.topic}")
+        else:
+            env.insert("ROS_LOCALHOST_ONLY", "1")
+            env.insert("ROS_DOMAIN_ID", str(45 + os.getpid() % 48))
+            executable, arguments = "glim_rosbag", replay_arguments(source, folder, offset, duration)
+            imu = f"  ·  {source.imu_count:,} 条 IMU" if source.imu_topic else ""
+            self.status.setText(f"正在运行 {metadata['label']}  ·  {source.count:,} 帧点云{imu}")
+        self.refresh_runs(folder)
+        self.tabs.setCurrentIndex(1 if self.live_monitor else 3)
+        self.process.setProcessEnvironment(env)
+        self.process.setWorkingDirectory(str(folder))
+        self.process.start(str(self.glim_bin / executable), arguments)
+
+    def poll_online(self):
+        try:
+            self.live_monitor.poll()
+        except RuntimeError as error:
+            self.live_poll.stop()
+            self.live_refresh.stop()
+            self.live_info.setText(f"在线监视中断。{error}")
+
+    def update_online(self):
+        monitor = self.live_monitor
+        message = monitor.status()
+        self.bag_info.setText(message)
+        if self.folder == self.run_folder:
+            self.live_info.setText(message)
+            if monitor.count and self.tabs.currentIndex() == 1:
+                self.render_live_track()
+
+    def render_live_track(self):
+        points = list(self.live_monitor.points)
+        self.render_tracks((points, [], []), fit=self.live_fit.isChecked())
+
+    def drain_log(self):
+        data = bytes(self.process.readAllStandardOutput())
+        if not data or self.log_file is None:
+            return
+        self.log_file.write(data)
+        self.log_file.flush()
+        decoded = self.log_decoder.decode(data)
+        if self.folder == self.run_folder:
+            self.logs.moveCursor(QTextCursor.End)
+            self.logs.insertPlainText(decoded)
+            self.logs.ensureCursorVisible()
+
+    def stop_run(self):
+        if self.run_folder is None:
+            return
+        self.stop_requested = True
+        self.stop_button.setEnabled(False)
+        self.restart_button.setEnabled(False)
+        detail = "新参数将启动一轮新的建图。" if self.pending_run else ""
+        self.status.setText(f"正在停止 GLIM 并保存已处理的结果。{detail}")
+        self.interrupt_process()
+
+    def process_started(self):
+        if self.stop_requested:
+            self.interrupt_process()
+
+    def interrupt_process(self):
+        pid = self.process.processId()
+        if pid:
+            try:
+                os.kill(pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+
+    def process_error(self, error):
+        if error == QProcess.FailedToStart:
+            self.finalize("failed", self.process.errorString())
+
+    def finished(self, exit_code, exit_status):
+        if self.run_folder is None:
+            return
+        self.drain_log()
+        dump = self.run_folder / "map"
+        trajectory = dump / "traj_lidar.txt"
+        saved = trajectory.is_file() and trajectory.stat().st_size > 0 and (dump / "graph.txt").is_file()
+        if exit_code or exit_status != QProcess.NormalExit:
+            self.finalize("failed", f"GLIM 退出码 {exit_code}，详情见运行日志。")
+        elif self.stop_requested and self.live_monitor:
+            if saved:
+                self.finalize("complete", "在线建图完成，轨迹与地图已保存。")
+            else:
+                self.finalize("stopped", "在线建图已停止。收到足够点云后可生成子图和轨迹。")
+        elif self.stop_requested:
+            self.finalize("stopped", "已保存部分地图。" if saved else "本轮没有可查看的地图。")
+        elif not saved:
+            self.finalize("failed", "没有生成有效的全局轨迹和地图，请检查运行日志。")
+        else:
+            self.finalize("complete", "轨迹与地图已保存。")
+
+    def finalize(self, state, message):
+        if self.run_folder is None:
+            return
+        folder = self.run_folder
+        self.live_poll.stop()
+        self.live_refresh.stop()
+        if self.live_monitor:
+            self.run_metadata.update(live_pose_count=self.live_monitor.count)
+            self.live_monitor.close()
+            self.live_monitor = None
+        self.log_file.close()
+        self.log_file = None
+        self.run_metadata.update(status=state, message=message)
+        try:
+            write_json(folder / "run.json", self.run_metadata)
+        except OSError as error:
+            message = f"{message} 运行记录写入失败。{error}"
+        self.run_folder, self.run_metadata = None, None
+        self.input_mode.setEnabled(True)
+        self.restart_button.hide()
+        self.run_button.show()
+        self.run_button.setEnabled(self.config is not None)
+        self.stop_button.setEnabled(False)
+        self.inspect_bag()
+        self.refresh_runs(folder)
+        self.status.setText(message)
+        if state == "complete":
+            self.tabs.setCurrentIndex(1)
+        pending, self.pending_run = self.pending_run, None
+        if self.close_after_stop:
+            self.close()
+        elif pending and state != "failed":
+            try:
+                self.launch_run(*pending)
+            except INPUT_ERRORS as error:
+                self.status.setText(f"新参数运行未启动。{error}")
+
+    @staticmethod
+    def run_info(folder):
+        path = folder / "run.json"
+        try:
+            return read_json(path) if path.is_file() else {}
+        except INPUT_ERRORS:
+            return {}
+
+    @staticmethod
+    def dump(folder):
+        return folder / "map" if (folder / "run.json").is_file() else folder
+
+    def refresh_runs(self, wanted=None):
+        saved = {path.parent for path in self.output.glob("*/run.json")}
+        paths = sorted(saved | self.imported, key=lambda p: (p.name, str(p)), reverse=True)
+        self.run_list.blockSignals(True)
+        self.run_list.clear()
+        active = None
+        for folder in paths:
+            meta = self.run_info(folder)
+            state = STATUS.get(meta.get("status"), "外部结果")
+            if meta.get("status") == "running" and self.run_folder != folder:
+                state = "状态待确认"
+            name = meta.get("label", folder.name)
+            mode = {"online": "在线", "bag": "录包"}.get(meta.get("mode"))
+            item = QListWidgetItem(f"{name}\n{mode + ' · ' if mode else ''}{state}")
+            item.setToolTip(str(folder))
+            item.setData(Qt.UserRole, str(folder))
+            self.run_list.addItem(item)
+            if folder == wanted:
+                active = item
+        self.run_list.setCurrentItem(active)
+        self.run_list.blockSignals(False)
+        self.select_run(active)
+
+    def import_run(self):
+        selected = QFileDialog.getExistingDirectory(self, "选择 GLIM 结果目录", str(self.output.parent))
+        if selected:
+            folder = Path(selected).resolve()
+            dump = self.dump(folder)
+            if not (dump / "graph.txt").is_file() and not (dump / "odom_lidar.txt").is_file():
+                self.status.setText("该目录没有 GLIM 的因子图或轨迹结果。")
+                return
+            self.imported.add(folder)
+            self.refresh_runs(folder)
+            self.tabs.setCurrentIndex(1)
+
+    def select_run(self, item, _previous=None):
+        self.folder = Path(item.data(Qt.UserRole)) if item is not None else None
+        self.show_results()
+
+    def set_reference(self):
+        self.reference = self.folder
+        self.show_results()
+        self.tabs.setCurrentIndex(1)
+
+    def reuse_config(self):
+        snapshot = self.folder / "config"
+        self.config_path.setText(str(snapshot))
+        self.load_template()
+        self.tabs.setCurrentIndex(0)
+
+    def show_results(self):
+        self.logs.clear()
+        self.graph_points, self.graph_factors, self.selected_node = {}, [], None
+        current_odom, current_global, reference_global = [], [], []
+        online = self.live_monitor is not None and self.folder == self.run_folder
+        self.live_info.setVisible(online)
+        self.live_fit.setVisible(online)
+        self.metrics.setVerticalHeaderItem(0, QTableWidgetItem("显示位姿数" if online else "导出位姿数"))
+        self.comparison_info.clear()
+        if self.folder:
+            dump = self.dump(self.folder)
+            meta = self.run_info(self.folder)
+            self.result_title.setText(meta.get("label", self.folder.name))
+            changes = " · ".join(f"{c['parameter']} {c['before']} → {c['after']}" for c in meta.get("changes", []))
+            details = [changes] if changes else []
+            if meta.get("odometry"):
+                details.append(ODOMETRY_LABELS.get(meta["odometry"], meta["odometry"]))
+            if meta.get("mode") == "online":
+                details.append(f"在线 ROS 2  ·  {meta['topic']}  ·  {meta['reliability']}")
+                if meta.get("imu_topic"):
+                    details.append(f"IMU {meta['imu_topic']}  ·  {meta['imu_reliability']}")
+            if self.reference and not online:
+                ref_meta = self.run_info(self.reference)
+                details.append(f"对照 {ref_meta.get('label', self.reference.name)}")
+                keys = ("bag", "topic", "imu_topic", "offset", "duration")
+                if meta.get("mode") == "online" or ref_meta.get("mode") == "online":
+                    details.append("包含现场采集的轨迹，请核对实际路线")
+                elif meta and ref_meta and any(meta.get(key) != ref_meta.get(key) for key in keys):
+                    details.append("录包或回放范围不同")
+            self.comparison_info.setText("  ·  ".join(details))
+            self.reuse_button.setEnabled((self.folder / "config/config.json").is_file())
+            self.view_map.setEnabled((dump / "graph.bin").is_file())
+            try:
+                current_odom = poses(dump / "odom_lidar.txt")
+                current_global = poses(dump / "traj_lidar.txt")
+                if self.reference and not online:
+                    reference_global = poses(self.dump(self.reference) / "traj_lidar.txt")
+                if (dump / "graph.txt").is_file():
+                    self.graph_points, self.graph_factors = load_graph(dump)
+                log = self.folder / "glim.log"
+                if log.is_file():
+                    with log.open("rb") as file:
+                        file.seek(max(0, log.stat().st_size - 350_000))
+                        self.logs.setPlainText(file.read().decode("utf-8", "replace"))
+                self.logs.moveCursor(QTextCursor.End)
+            except INPUT_ERRORS as error:
+                self.status.setText(f"部分结果无法读取。{error}")
+        else:
+            self.result_title.setText("选择一次已完成的运行")
+            self.reuse_button.setEnabled(False)
+            self.view_map.setEnabled(False)
+        self.reference_button.setEnabled(bool(current_global))
+        if online:
+            self.live_info.setText("等待 GLIM 输出雷达位姿。")
+            self.render_live_track()
+        else:
+            self.render_tracks((current_odom, current_global, reference_global))
+        self.render_graph(fit=True)
+
+    def render_tracks(self, tracks, fit=True):
+        for col, track in enumerate(tracks):
+            for row, value in enumerate(trajectory_metrics(track)):
+                display = "—" if not track or value is None else (str(value) if row == 0 else f"{value:.3f} m")
+                item = QTableWidgetItem(display)
+                item.setTextAlignment(Qt.AlignCenter)
+                self.metrics.setItem(row, col, item)
+        colors = (COLORS["odometry"], COLORS["optimized"], COLORS["reference"])
+        self.trajectory.trajectories(zip(tracks, colors), fit=fit)
+
+    def render_graph(self, fit=False):
+        gap = self.minimum_gap.value()
+        counts = self.factor_plot.graph(self.graph_points, self.graph_factors, gap, self.selected_node, fit)
+        if not self.graph_points:
+            self.graph_info.setText("停止并保存在线建图后查看子图匹配因子。" if self.live_monitor
+                                    and self.folder == self.run_folder else "选择包含子图位姿和 graph.txt 的结果。")
+            self.factor_info.setText("点击子图查看连接。滚轮缩放，拖动平移。")
+            return
+        visible = sum(counts.values()) // 2
+        if not self.graph_factors:
+            self.graph_info.setText(f"{len(self.graph_points)} 张子图。graph.txt 中没有导出的点云匹配因子。")
+        else:
+            self.graph_info.setText(
+                f"{len(self.graph_points)} 张子图 · 显示 {visible} / {len(self.graph_factors)} 条匹配因子 · "
+                "XY 俯视。跨段匹配需要结合轨迹和场景核对。"
+            )
+        if self.selected_node is None:
+            self.factor_info.setText("点击子图查看连接。滚轮缩放，拖动平移。")
+        else:
+            identifier = self.selected_node
+            x, y, z = self.graph_points[identifier]
+            factor_types = sorted({
+                factor.kind for factor in self.graph_factors
+                if factor.separation >= gap and identifier in (factor.a, factor.b)
+                and factor.a in self.graph_points and factor.b in self.graph_points
+            })
+            kinds = f"  ·  {', '.join(factor_types)}" if factor_types else ""
+            self.factor_info.setText(
+                f"子图 {identifier}  ·  X {x:.2f} m  ·  Y {y:.2f} m  ·  Z {z:.2f} m"
+                f"  ·  {counts.get(identifier, 0)} 条当前可见约束{kinds}"
+            )
+
+    def pick_submap(self, identifier):
+        self.selected_node = identifier
+        self.render_graph()
+
+    def fit_current_plot(self, index):
+        if index == 1 and self.live_monitor and self.folder == self.run_folder:
+            self.render_live_track()
+        if index in (1, 2):
+            QTimer.singleShot(0, [self.trajectory, self.factor_plot][index - 1].fit)
+
+    def open_viewer(self):
+        dump = self.dump(self.folder)
+        arguments = ["--map_path", str(dump)]
+        if (dump / "config/config.json").is_file():
+            arguments.extend(("--config_path", str(dump / "config")))
+        working_directory = str(self.folder) if (self.folder / "run.json").is_file() else "/tmp"
+        started, _ = QProcess.startDetached(str(self.glim_bin / "offline_viewer"), arguments, working_directory)
+        if not started:
+            self.status.setText("GLIM 三维查看器启动失败。")
+
+    def closeEvent(self, event):
+        if self.run_folder is None:
+            event.accept()
+            return
+        event.ignore()
+        result = QMessageBox.question(self, "GLIM 运行中", "是否请求 GLIM 停止并保存后关闭？")
+        if result == QMessageBox.Yes:
+            self.close_after_stop = True
+            self.pending_run = None
+            if not self.stop_requested:
+                self.stop_run()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    window = Tuner()
+    window.show()
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -130,6 +130,47 @@ GLIM 正常退出时会保存结果；启动文件默认使用 `/tmp` 下每次�
 
 目前已通过无界面模块加载和模拟点云到 LiDAR 里程计的基本测试，但真实雷达的点云排列、时间戳、GPU 建图与可视化效果仍需实机验证。GLIM 自带窗口和 RViz 模块默认启用；RViz 中可使用 `map` 固定坐标系和 `/glim_ros/map` 点云话题观察地图。
 
+### GLIM 调参台
+
+在 Ubuntu 桌面的终端中，进入工作区根目录运行以下命令。
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ros2 run moonwake_localization glim_tuner
+```
+
+首次构建时，先初始化两个 GLIM 子模块并安装 GLIM 所需的 GTSAM 和 gtsam_points。启用 GPU 时还需要 CUDA 工具链。安装桌面依赖并构建工作区中的 GLIM、`glim_ros` 和调参台。
+
+```bash
+sudo apt install python3-pyqt5 python3-yaml
+source /opt/ros/humble/setup.bash
+colcon build --symlink-install --packages-up-to moonwake_localization
+```
+
+构建后执行上面的启动命令。在线模式由调参台启动 `glim_rosnode`，启动雷达驱动后即可选择对应的 ROS 2 点云话题。
+
+#### 算法模式与传感器
+
+在「算法模式」选择 VLP-16 LiDAR-only、LiDAR + IMU（CPU）或 LiDAR + IMU（GPU）。CPU 和 GPU 预设读取安装的 GLIM 配置，使用各自的前端和建图参数。也可以在「配置模板」加载现有的、含 `config.json` 的目录。选择模式后，「前端」页显示当前模块和适用参数。
+
+LiDAR + IMU 模式需要配置点云和 IMU 话题。录包回放会检查两种消息及其数量，在线模式提供每个话题的 QoS 设置，并显示发布者和 IMU 数据是否到达。「传感器」页可编辑 IMU 噪声和 `T_lidar_imu`，该变换把 IMU 坐标中的点变换到 LiDAR 坐标，格式为 `x y z qx qy qz qw`。上游预设里的外参是示例，实际建图应填入你的设备标定结果。「时间与坐标系」页可编辑两个传感器的时间偏移（秒）和坐标系名称。
+
+#### 录包回放
+
+1. 选择含 `metadata.yaml` 的 ROS 2 录包目录。界面显示当前配置所需的点云话题、帧数和包时长。选择起始偏移和处理时长，时长填 `0` 时运行到包尾。
+2. 先用默认 VLP-16 配置跑一轮，在「轨迹对比」里设为对照。回到「参数与运行」，修改一个参数并在相同区段复跑。每轮通过 `glim_rosbag` 直接读取录包，在结果目录下保存独立的 `config/`、`glim.log`、`run.json` 和 `map/`。可以用「用此轮参数」载入之前保存的配置。
+3. 在「轨迹对比」中查看前端、全局优化和对照轨迹。前端失稳时先看最大单帧位移、轨迹和地图形状。首尾位置差适用于确实回到起点的区段。拖动平移或使用滚轮缩放，可通过「打开 GLIM 地图」在原生三维窗口里查看输出。
+4. 「因子图」读取已保存的 `graph.txt` 及子图位姿，显示全局子图匹配约束。用子图编号间隔过滤跨段匹配，点击节点可高亮相关约束。结合实际路线和地图核对疑似回环。此前保存的 GLIM 地图可通过「打开已有结果」直接导入。
+
+调参台默认写入当前目录下的 `rosbag2_glim_tuning/`。如果录包区段很短，GLIM 可能尚未形成可保存的子图，可延长处理时长后重试。
+
+#### 在线 ROS 2
+
+1. 启动雷达驱动，在同一 ROS 2 域启动调参台。输入模式切换为「在线 ROS 2」，选择点云话题（VLP-16 默认 `/velodyne_points`）和匹配驱动的 QoS。也可以用 `ros2 bag play` 发布 ROS 话题测试这一模式。
+2. 点击「开始在线建图」。轨迹页随 GLIM 的 LiDAR 里程计更新，并显示话题发现情况和位姿接收频率。勾选「打开 GLIM 实时三维窗口」可看实时点云和地图。
+3. 修改参数后点击「应用参数并重启」。GLIM 在启动时读取 JSON 配置，这个操作会保存当前建图，并以新参数开始一轮独立的建图。点击「停止并保存」后可看完整的全局轨迹和因子图。
+
 ## 版本与验证含义
 
 - 任务分支：正在开发或等待 Review；
