@@ -4,7 +4,7 @@
 
 本仓库采用 **ROS 2 Monorepo**：一个 Git 仓库对应一个 ROS 2 Workspace，所有上位机 Package 在同一个版本下构建、联调和部署。MCU 固件不放在本仓库中，但双方使用的接口和协议必须具有明确、可追踪的版本。
 
-> 当前状态：相机任务分支已纳入 RealSense 官方 ROS 2 驱动的两个必要 Package；尚待在目标 Ubuntu 主机完成 SDK 安装、构建与 D455 实机验证。
+> 相机第一阶段已完成 Humble 编译、合成 RGB-D 录包回放和 ONNX 离线推理。D455 真机配准与距离测量待验收。
 
 ## 开发环境
 
@@ -28,6 +28,7 @@ moonwake-autonomy/
 ├── .github/
 │   └── pull_request_template.md
 ├── docs/                        # 本仓库的设备接入与验证说明
+├── model/                       # 本地权重，模型文件由 Git 忽略
 ├── third_party/                 # 纳入的上游源码版本与许可声明
 ├── .editorconfig
 ├── .gitattributes
@@ -45,12 +46,12 @@ moonwake-autonomy/
 | `realsense2_camera` | D455 相机采集与 ROS 2 话题发布 |
 | `realsense2_camera_msgs` | 相机驱动使用的消息、服务与 Action |
 
-计划中的自有模块边界如下。表中的 Package 会在对应功能确实需要本仓库代码时创建，不提前建立没有内容的空包。
+自有模块边界如下。相机第一阶段包含 `moonwake_bringup`、`moonwake_camera` 和 `moonwake_perception`。
 
 | Package | 职责 |
 | --- | --- |
 | `moonwake_interfaces` | 自定义 Message、Service、Action 与接口兼容约定 |
-| `moonwake_camera` | 官方驱动不能覆盖时的相机适配代码；启动参数可先放在 `moonwake_bringup` |
+| `moonwake_camera` | 视频文件发布和 RGB-D 采集、回放的检查工具 |
 | `moonwake_perception` | 目标检测、跟踪与视觉测量 |
 | `moonwake_localization` | 定位观测与位姿估计 |
 | `moonwake_fusion` | 当融合实现需要独立维护时，承载 GNSS、IMU、视觉等多传感器状态估计 |
@@ -92,22 +93,7 @@ git switch -c feat/camera-usb-capture
 
 ## 构建与测试
 
-相机驱动源码依赖单独安装的 RealSense SDK `librealsense2`，最低版本为 2.56。请先按 [D455 接入说明](docs/realsense_d455.md)安装并确认 SDK，再在 Ubuntu 22.04 中从仓库根目录执行：
-
-```bash
-source /opt/ros/humble/setup.bash
-
-rosdep install --from-paths src --ignore-src --skip-keys=librealsense2 -r -y
-colcon build --symlink-install
-
-source install/setup.bash
-colcon test
-colcon test-result --verbose
-```
-
-修改 C++ 源码后必须重新构建。不要把 `--symlink-install` 理解为 C++ 代码无需编译。
-
-相机的启动方式、参数与验证方法见 [D455 接入说明](docs/realsense_d455.md)。其他 Package 的具体说明由各自 README 维护。
+相机驱动依赖 RealSense SDK，离线推理依赖 ONNX Runtime C++。`camera.launch.py` 可选择本地视频发布或 D455 实时 RGB-D 输入。安装、构建、切换命令、标准 Topic、rosbag 回放和验证结果见 [D455 与 ONNX 第一阶段](docs/realsense_d455.md)。权重路径由 `--model` 指定，本地权重目录为 [model/](model/README.md)。
 
 ## 版本与验证含义
 
