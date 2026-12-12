@@ -1,0 +1,21 @@
+/sensors/d455:
+  ros__parameters:
+    camera_name: d455
+    device_type: D455
+    enable_color: true
+    enable_depth: true
+    enable_sync: true
+    align_depth.enable: true
+    rgb_camera.color_profile: "640x480x30"
+    rgb_camera.color_format: RGB8
+    color_qos: SENSOR_DATA
+    color_info_qos: SENSOR_DATA
+    depth_module.depth_profile: "848x480x30"
+    depth_module.depth_format: Z16
+    depth_qos: SENSOR_DATA
+    depth_info_qos: SENSOR_DATA
+    colorizer.enable: false
+    pointcloud.enable: false
+    enable_gyro: false
+    enable_accel: false
+    publish_tf: true

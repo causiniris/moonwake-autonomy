@@ -4,7 +4,7 @@
 
 本仓库采用 **ROS 2 Monorepo**：一个 Git 仓库对应一个 ROS 2 Workspace，所有上位机 Package 在同一个版本下构建、联调和部署。MCU 固件不放在本仓库中，但双方使用的接口和协议必须具有明确、可追踪的版本。
 
-> 当前分支正在开发 VLP-16 雷达接入：已添加点云检查节点、GLIM 源码子模块及无 IMU 测试配置。点云检查节点已完成构建；GLIM 实机建图效果仍待验证。
+> 当前工作区包含 VLP-16 点云检查与 GLIM 调参台，以及 D455 的 RGB-D 启动配置、采集检查和浮漂 ONNX 离线推理。
 
 ## 开发环境
 
@@ -24,7 +24,11 @@ moonwake-autonomy/
 ├── src/                         # 所有 ROS 2 Package
 │   ├── glim/                    # GLIM 核心库（Git 子模块）
 │   ├── glim_ros2/               # GLIM ROS 2 接口（Git 子模块）
-│   └── moonwake_localization/   # 定位与点云检查
+│   ├── moonwake_bringup/        # 设备启动与配置
+│   ├── moonwake_camera/         # RGB-D 输入检查
+│   ├── moonwake_localization/   # VLP-16 与 GLIM
+│   └── moonwake_perception/     # 浮漂识别
+├── docs/                        # 设备接入与验证文档
 ├── build/                       # colcon 生成，不提交
 ├── install/                     # colcon 生成，不提交
 ├── log/                         # colcon 生成，不提交
@@ -39,12 +43,12 @@ moonwake-autonomy/
 
 仓库根目录只有一套 `build/`、`install/` 和 `log/`。每个 Package 根据实际需要维护自己的 `src/`、`include/`、`launch/`、`config/` 和 `test/`，不得在 Package 内部重复创建工作区级构建目录。
 
-模块边界如下。除当前分支已有的 `moonwake_localization` 和第三方子模块外，其他 Package 按对应功能的开发进度创建。
+当前自有包为 `moonwake_bringup`、`moonwake_camera`、`moonwake_localization` 和 `moonwake_perception`。官方 RealSense ROS 2 驱动由系统或外部工作区提供。
 
 | Package | 职责 |
 | --- | --- |
 | `moonwake_interfaces` | 自定义 Message、Service、Action 与接口兼容约定 |
-| `moonwake_camera` | 相机接入、图像采集、时间戳与相机信息 |
+| `moonwake_camera` | RGB-D 输入、时间戳、内参与深度单位检查 |
 | `moonwake_perception` | 目标检测、跟踪与视觉测量 |
 | `moonwake_localization` | 定位观测与位姿估计 |
 | `moonwake_fusion` | GNSS、IMU、视觉等多传感器状态估计 |
@@ -89,6 +93,8 @@ git switch -c feat/camera-usb-capture
 
 ## 构建与测试
 
+D455 启动、官方驱动安装、参数和回放见 [D455 与 ONNX 验证](docs/realsense_d455.md)。
+
 在 Ubuntu 22.04 上，从仓库根目录构建当前点云检查节点：
 
 ```bash
@@ -122,13 +128,13 @@ source install/setup.bash
 ros2 launch moonwake_localization glim_vlp16_lidar_only.launch.py
 ```
 
-启动文件使用 `config/glim/vlp16_lidar_only/` 中的独立配置。GLIM 使用 CT LiDAR-only 里程计和逐点时间去畸变，关闭子图和全局建图中的 IMU 因子，并订阅 `/velodyne_points`。当前 VLP-16 配置使用 0.25 m 的 iVox 体素和 30 个协方差近邻。预处理和里程计使用单线程，便于复现同包调参结果。更换驱动配置后，应重新核对发布端与 `RELIABLE / VOLATILE` 订阅 QoS 的兼容性。
+启动文件默认使用 `config/glim/vlp16_building_loop/`。GLIM 使用 CT LiDAR-only 里程计和逐点时间去畸变，关闭子图和全局建图中的 IMU 因子，并订阅 `/velodyne_points`。预处理和里程计使用单线程。更换驱动配置后，应重新核对发布端与 `RELIABLE / VOLATILE` 订阅 QoS 的兼容性。需要通用预设时，用 `config_path` 指向已安装的 `config/glim/vlp16_lidar_only/`。
 
 此版本 GLIM 仍会建立一个未使用的 IMU 订阅，配置中的 `/moonwake_unused_imu` 是占位话题，不表示需要接入 IMU。`velodyne` 暂时作为位姿和点云坐标系，不代表已经完成雷达到船体的外参标定。
 
 GLIM 正常退出时会保存结果；启动文件默认使用 `/tmp` 下每次不同的目录，并在启动参数中显示该路径。`/tmp` 不保证长期保存，需要保留结果时可通过 `dump_path` 指定一个未使用的目录。
 
-目前已通过无界面模块加载和模拟点云到 LiDAR 里程计的基本测试，但真实雷达的点云排列、时间戳、GPU 建图与可视化效果仍需实机验证。GLIM 自带窗口和 RViz 模块默认启用；RViz 中可使用 `map` 固定坐标系和 `/glim_ros/map` 点云话题观察地图。
+已使用真实 VLP-16 点云录包验证 LiDAR-only GPU 建图。GLIM 自带窗口和 RViz 模块默认启用；RViz 中可使用 `map` 固定坐标系和 `/glim_ros/map` 点云话题观察地图。
 
 ### GLIM 调参台
 
@@ -152,9 +158,15 @@ colcon build --symlink-install --packages-up-to moonwake_localization
 
 #### 算法模式与传感器
 
-在「算法模式」选择 VLP-16 LiDAR-only、LiDAR + IMU（CPU）或 LiDAR + IMU（GPU）。CPU 和 GPU 预设读取安装的 GLIM 配置，使用各自的前端和建图参数。也可以在「配置模板」加载现有的、含 `config.json` 的目录。选择模式后，「前端」页显示当前模块和适用参数。
+「算法模式」默认选择 VLP-16 LiDAR-only（建筑物大场景）。也可选择通用 VLP-16 LiDAR-only、LiDAR + IMU（CPU）或 LiDAR + IMU（GPU）。CPU 和 GPU 预设读取安装的 GLIM 配置，使用各自的前端和建图参数。也可以在「配置模板」加载现有的、含 `config.json` 的目录。选择模式后，「前端」页显示当前模块和适用参数。
 
 LiDAR + IMU 模式需要配置点云和 IMU 话题。录包回放会检查两种消息及其数量，在线模式提供每个话题的 QoS 设置，并显示发布者和 IMU 数据是否到达。「传感器」页可编辑 IMU 噪声和 `T_lidar_imu`，该变换把 IMU 坐标中的点变换到 LiDAR 坐标，格式为 `x y z qx qy qz qw`。上游预设里的外参是示例，实际建图应填入你的设备标定结果。「时间与坐标系」页可编辑两个传感器的时间偏移（秒）和坐标系名称。
+
+#### VLP-16 建筑物大场景预设
+
+默认 [建筑物大场景配置](src/moonwake_localization/config/glim/vlp16_building_loop/config.json) 对应 2026-12-08 完成的在线调参记录。该轮接收 3,837 个位姿样本，使用 iVox 0.75 m、远点阈值 40 m、30 个协方差近邻及关闭的 CT dogleg。通用预设使用 iVox 0.25 m、远点阈值 100 m。
+
+以该建筑场景预设从头回放 12 月 6 日的 VLP-16 建筑物大圈录包，输入包含 3,983 帧点云。关闭可视化扩展的 GPU 回放保存了 3,973 个雷达位姿，优化轨迹的首尾距离为 17.23 m。该距离反映这次回放的残余闭环偏差，现场验收时仍需核对真实轨迹。
 
 #### 录包回放
 
