@@ -13,7 +13,7 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     config_directory = PathJoinSubstitution([
         FindPackageShare('moonwake_localization'),
-        'config', 'glim', 'vlp16_lidar_only',
+        'config', 'glim', 'vlp16_building_loop',
     ])
     default_dump_path = os.path.join(
         tempfile.gettempdir(), 'moonwake_glim_vlp16_' + uuid.uuid4().hex)

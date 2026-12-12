@@ -86,10 +86,12 @@ class Tuner(QMainWindow):
         self.font_pixels = None
         self.resize(*DEFAULT_WINDOW_SIZE)
         self.setMinimumSize(870, 600)
-        self.template = Path(get_package_share_directory("moonwake_localization")) / "config/glim/vlp16_lidar_only"
+        local_templates = Path(get_package_share_directory("moonwake_localization")) / "config/glim"
+        self.template = local_templates / "vlp16_building_loop"
         upstream_template = Path(get_package_share_directory("glim")) / "config"
         self.presets = {
-            "vlp16": (self.template, {}),
+            "vlp16_building": (self.template, {}),
+            "vlp16": (local_templates / "vlp16_lidar_only", {}),
             "lio_cpu": (upstream_template, CPU_MODULES),
             "lio_gpu": (upstream_template, {}),
         }
@@ -231,6 +233,7 @@ class Tuner(QMainWindow):
         self.input_mode.addItems(["录包回放", "在线 ROS 2"])
         form.addRow("输入模式", self.input_mode)
         self.preset = QComboBox()
+        self.preset.addItem("VLP-16 LiDAR-only（建筑物大场景）", "vlp16_building")
         self.preset.addItem("VLP-16 LiDAR-only（CT）", "vlp16")
         self.preset.addItem("LiDAR + IMU（CPU）", "lio_cpu")
         self.preset.addItem("LiDAR + IMU（GPU）", "lio_gpu")
