@@ -14,12 +14,14 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'config_file', default_value=default_config,
-            description='ROS 2 parameter YAML for /sensors/d455',
+            description='D455 驱动参数文件',
         ),
         DeclareLaunchArgument(
             'serial_no', default_value='',
-            description='Optional D455 serial number',
+            description='多台相机时指定 D455 序列号',
         ),
+        DeclareLaunchArgument('image_topic', default_value='/sensors/camera/image_raw'),
+        # -------- RealSense D455 驱动节点 --------
         Node(
             package='realsense2_camera',
             executable='realsense2_camera_node',
@@ -30,8 +32,9 @@ def generate_launch_description():
                 LaunchConfiguration('config_file'),
                 {'serial_no': ParameterValue(LaunchConfiguration('serial_no'), value_type=str)},
             ],
+            # 将驱动的私有话题映射到统一的相机接口
             remappings=[
-                ('~/color/image_raw', 'camera/image_raw'),
+                ('~/color/image_raw', LaunchConfiguration('image_topic')),
                 ('~/aligned_depth_to_color/image_raw', 'camera/aligned_depth/image_raw'),
                 ('~/color/camera_info', 'camera/camera_info'),
             ],

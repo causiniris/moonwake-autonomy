@@ -2,15 +2,17 @@
 <package format="3">
   <name>moonwake_camera</name>
   <version>0.1.0</version>
-  <description>Read-only RGB-D stream checks for capture and bag playback.</description>
+  <description>Image and video file playback and RGB-D stream checks for Moonwake cameras.</description>
   <maintainer email="2931667067@qq.com">causiniris</maintainer>
-  <!-- The repository has not yet selected a license. -->
+  <!-- 本仓库尚未选定许可证。 -->
   <license>LicenseRef-Unspecified</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>cv_bridge</depend>
+  <depend>libopencv-dev</depend>
   <depend>message_filters</depend>
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
   <export>
     <build_type>ament_cmake</build_type>
   </export>

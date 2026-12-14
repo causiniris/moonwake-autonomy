@@ -4,7 +4,7 @@
 
 本仓库采用 **ROS 2 Monorepo**：一个 Git 仓库对应一个 ROS 2 Workspace，所有上位机 Package 在同一个版本下构建、联调和部署。MCU 固件不放在本仓库中，但双方使用的接口和协议必须具有明确、可追踪的版本。
 
-> 当前工作区包含 VLP-16 点云检查与 GLIM 调参台，以及 D455 的 RGB-D 启动配置、采集检查和浮漂 ONNX 离线推理。
+> 工作区包含 [VLP-16 点云检查与 GLIM 调参台](#雷达快速启动) 和 [相机采集与浮漂检测](#相机快速启动)。相机已在 D455 真机上跑通 RGB-D 采集和绿、白浮漂二维检测。检测结果使用原图像素坐标。配准边缘误差和已知距离精度仍待实测。
 
 ## 开发环境
 
@@ -21,19 +21,25 @@
 
 ```text
 moonwake-autonomy/
-├── src/                         # 所有 ROS 2 Package
+├── src/                         # 自有包与 GLIM 子模块
 │   ├── glim/                    # GLIM 核心库（Git 子模块）
 │   ├── glim_ros2/               # GLIM ROS 2 接口（Git 子模块）
 │   ├── moonwake_bringup/        # 设备启动与配置
-│   ├── moonwake_camera/         # RGB-D 输入检查
+│   ├── moonwake_camera/         # 文件输入与 RGB-D 检查
+│   ├── moonwake_interfaces/     # 自定义消息
 │   ├── moonwake_localization/   # VLP-16 与 GLIM
 │   └── moonwake_perception/     # 浮漂识别
-├── docs/                        # 设备接入与验证文档
 ├── build/                       # colcon 生成，不提交
 ├── install/                     # colcon 生成，不提交
 ├── log/                         # colcon 生成，不提交
 ├── .github/
 │   └── pull_request_template.md
+├── docs/                        # 本仓库的设备接入与验证说明
+├── model/                       # 本地权重，模型文件由 Git 忽略
+├── third_party/                 # 第三方源码、版本记录与许可声明
+│   └── realsense_ros/
+│       ├── realsense2_camera/
+│       └── realsense2_camera_msgs/
 ├── .editorconfig
 ├── .gitattributes
 ├── .gitignore
@@ -43,18 +49,21 @@ moonwake-autonomy/
 
 仓库根目录只有一套 `build/`、`install/` 和 `log/`。每个 Package 根据实际需要维护自己的 `src/`、`include/`、`launch/`、`config/` 和 `test/`，不得在 Package 内部重复创建工作区级构建目录。
 
-当前自有包为 `moonwake_bringup`、`moonwake_camera`、`moonwake_localization` 和 `moonwake_perception`。官方 RealSense ROS 2 驱动由系统或外部工作区提供。
+相机使用以下两个官方 ROS 2 包。来源、版本和许可见 [RealSense 上游源码记录](third_party/realsense_ros/README.md)。
+
+| Package | 职责 |
+| --- | --- |
+| `realsense2_camera` | D455 相机采集与 ROS 2 话题发布 |
+| `realsense2_camera_msgs` | 相机驱动使用的消息、服务与 Action |
+
+当前五个自有包的职责如下。
 
 | Package | 职责 |
 | --- | --- |
 | `moonwake_interfaces` | 自定义 Message、Service、Action 与接口兼容约定 |
-| `moonwake_camera` | RGB-D 输入、时间戳、内参与深度单位检查 |
-| `moonwake_perception` | 目标检测、跟踪与视觉测量 |
-| `moonwake_localization` | 定位观测与位姿估计 |
-| `moonwake_fusion` | GNSS、IMU、视觉等多传感器状态估计 |
-| `moonwake_planning` | 任务与路径规划 |
-| `moonwake_navigation` | 导航决策与局部目标生成 |
-| `moonwake_mcu_bridge` | 上位机与 MCU 之间的通信桥接 |
+| `moonwake_camera` | 图片、视频发布和 RGB-D 采集、回放的检查工具 |
+| `moonwake_perception` | 浮漂 ONNX 推理、ROI 颜色过滤及调试图发布 |
+| `moonwake_localization` | VLP-16 点云检查、GLIM 启动配置和调参台 |
 | `moonwake_bringup` | 整船 Launch、参数组合与统一启动入口 |
 
 ## 获取代码
@@ -79,27 +88,71 @@ origin    = 个人 GitHub Fork
 upstream  = moonwake-vision/moonwake-autonomy
 ```
 
-开始新任务前，从最新的正式 `main` 创建短期任务分支：
+新任务从团队主线创建短期分支。个人 fork 的 `main` 可包含待评审的集成代码，单独构建当前版本时跳过这一步。
 
 ```bash
-git switch main
 git fetch upstream
-git merge --ff-only upstream/main
-git push origin main
-git switch -c feat/camera-usb-capture
+git switch --no-track -c feat/your-task upstream/main
 ```
 
 不要直接在个人 Fork 的 `main` 上开发。完整的分支、Commit、PR 与 Review 规则见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## 构建与测试
+## 相机快速启动
 
-D455 启动、官方驱动安装、参数和回放见 [D455 与 ONNX 验证](docs/realsense_d455.md)。
-
-在 Ubuntu 22.04 上，从仓库根目录构建当前点云检查节点：
+按 [环境与依赖说明](docs/realsense_d455.md#构建环境) 安装 RealSense SDK、OpenCV 和 ONNX Runtime C++，将双类权重放在 [model/best.onnx](model/README.md)。Git 忽略本地权重。以下命令从仓库根目录执行。
 
 ```bash
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install --packages-select moonwake_localization
+colcon build --symlink-install --packages-up-to moonwake_bringup \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
+source install/setup.bash
+
+# 连接 D455，在桌面环境启动检测和图像查看器
+ros2 launch moonwake_bringup camera.launch.py \
+  source:=d455 model_path:="$PWD/model/best.onnx" use_rqt:=true
+```
+
+无图形桌面时省略 `use_rqt:=true`。仅采集图像时省略 `model_path`。切换输入源前先停止当前 launch，各模式共用同一个检测节点。
+
+| `source` | 输入 | 其他启动参数 |
+| --- | --- | --- |
+| `d455`（默认） | 官方驱动发布彩色图、配准深度和内参 | 可用 `serial_no` 指定设备 |
+| `image` | 循环发布单张图片 | `image_path:=/path/to/frame.jpg image_fps:=1.0` |
+| `video` | 本地视频 | `video_path:=/path/to/test.mp4 video_loop:=true` |
+| `external` | 其他发布节点或 rosbag | 指定 `model_path`，用 `image_topic` 选择已有彩色图话题 |
+
+### 查看检测结果
+
+在 rqt 下拉菜单中选择图像话题。绿框和白框标出通过过滤的浮漂，红框标出被过滤的候选目标。掩膜只显示对应类别候选框内的分割结果。
+
+| 默认话题 | 内容 |
+| --- | --- |
+| `/sensors/camera/image_raw` | 原始彩色图 |
+| `/sensors/camera/aligned_depth/image_raw` | 配准到彩色图的深度图，D455 输出单位为毫米 |
+| `/sensors/camera/camera_info` | 彩色相机内参 |
+| `/perception/buoy_detections` | 浮漂类别、置信度、原图左上角坐标和宽高，未检出时发布空数组 |
+| `/perception/debug/image` | 检测框、类别、置信度和处理帧率 |
+| `/perception/debug/green_mask`、`/perception/debug/white_mask` | 绿色和白色浮漂的二值掩膜 |
+
+另开终端查看检测消息，或在 D455 模式下单独启动 RGB-D 同步检查。
+
+```bash
+source install/setup.bash
+ros2 topic echo /perception/buoy_detections --once
+ros2 run moonwake_camera rgbd_preflight --ros-args -r __ns:=/sensors/camera
+```
+
+### 验证情况
+
+已完成六个包的 Humble 构建、合成 RGB-D 录包回放、图片与视频检测、外部话题输入及 D455 真机联调。一次 12 秒真机采样中，960×960 模型在 CPU 上输出约 **3.44 帧/秒**，独立 RGB-D 检查节点在相邻时段的同步速率约为 29 帧/秒。部分帧中心区域没有有效深度。详见 [过滤参数、录包命令与验证记录](docs/realsense_d455.md)。
+
+## 雷达快速启动
+
+仅检查点云时，可以跳过 GLIM 及其 ROS 2 接口。从仓库根目录执行以下命令。
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --symlink-install --packages-ignore glim glim_ros --packages-select moonwake_localization
 source install/setup.bash
 ros2 run moonwake_localization pointcloud_preflight_node
 ```
@@ -119,11 +172,11 @@ source /opt/ros/humble/setup.bash
 ros2 launch velodyne velodyne-all-nodes-VLP16-launch.py
 ```
 
-在另一个终端构建本包并启动 GLIM 和点云检查节点：
+在另一个终端构建 GLIM、ROS 2 接口和点云检查节点，然后启动它们。
 
 ```bash
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install --packages-select moonwake_localization
+colcon build --symlink-install --packages-up-to moonwake_localization
 source install/setup.bash
 ros2 launch moonwake_localization glim_vlp16_lidar_only.launch.py
 ```
@@ -186,7 +239,7 @@ LiDAR + IMU 模式需要配置点云和 IMU 话题。录包回放会检查两种
 ## 版本与验证含义
 
 - 任务分支：正在开发或等待 Review；
-- `main`：已经完成 Review、可以构建，并通过当前阶段约定的岸上验证；
+- 团队 `main`：已经完成 Review、可以构建，并通过当前阶段约定的岸上验证；
 - `onboard-YYYYMMDD-NN` Tag：已经记录一次指定的船上或下水验证；
 - `release/*`：仅在比赛版本需要冻结，而 `main` 仍需继续开发时由 Maintainer 创建。
 
@@ -205,10 +258,10 @@ ROS 2 参数、传感器标定和正式运行配置通常是可复现性的一�
 
 ## 参与协作
 
-所有修改通过任务分支和 Pull Request 进入 `main`。PR 必须说明修改背景、主要改动、实际验证、影响范围和已知限制。接口、依赖、参数、启动方式或部署步骤发生变化时，应在同一 PR 更新对应文档。
+所有修改通过任务分支和 Pull Request 进入团队 `main`。PR 必须说明修改背景、主要改动、实际验证、影响范围和已知限制。接口、依赖、参数、启动方式或部署步骤发生变化时，应在同一 PR 更新对应文档。
 
 问题、设计讨论和无法复现的异常优先通过 GitHub Issue 记录，避免重要结论只保留在个人聊天记录中。
 
 ## License
 
-本仓库目前尚未选择开源许可证。在正式添加 `LICENSE` 前，请勿假定仓库内容已经获得对外复制、修改或再发布授权。
+本仓库自有代码目前尚未选择开源许可证。在正式添加根目录 `LICENSE` 前，请勿假定自有内容已经获得对外复制、修改或再发布授权。纳入的 RealSense 上游源码依照其独立的 Apache 2.0 许可与声明分发，见 [third_party/realsense_ros](third_party/realsense_ros/README.md)。
