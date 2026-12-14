@@ -4,7 +4,7 @@
 
 本仓库采用 **ROS 2 Monorepo**：一个 Git 仓库对应一个 ROS 2 Workspace，所有上位机 Package 在同一个版本下构建、联调和部署。MCU 固件不放在本仓库中，但双方使用的接口和协议必须具有明确、可追踪的版本。
 
-> 相机第一阶段已完成 Humble 编译、合成 RGB-D 录包回放和 ONNX 离线推理。D455 真机配准与距离测量待验收。
+> 当前相机分支已在 D455 真机上跑通 RGB-D 采集和绿、白浮漂二维检测。检测结果使用原图像素坐标。配准边缘误差和已知距离精度仍待实测。
 
 ## 开发环境
 
@@ -21,7 +21,7 @@
 
 ```text
 moonwake-autonomy/
-├── src/                         # 所有 ROS 2 Package
+├── src/                         # Moonwake 自有 ROS 2 包
 ├── build/                       # colcon 生成，不提交
 ├── install/                     # colcon 生成，不提交
 ├── log/                         # colcon 生成，不提交
@@ -29,7 +29,10 @@ moonwake-autonomy/
 │   └── pull_request_template.md
 ├── docs/                        # 本仓库的设备接入与验证说明
 ├── model/                       # 本地权重，模型文件由 Git 忽略
-├── third_party/                 # 纳入的上游源码版本与许可声明
+├── third_party/                 # 第三方源码、版本记录与许可声明
+│   └── realsense_ros/
+│       ├── realsense2_camera/
+│       └── realsense2_camera_msgs/
 ├── .editorconfig
 ├── .gitattributes
 ├── .gitignore
@@ -46,13 +49,13 @@ moonwake-autonomy/
 | `realsense2_camera` | D455 相机采集与 ROS 2 话题发布 |
 | `realsense2_camera_msgs` | 相机驱动使用的消息、服务与 Action |
 
-自有模块边界如下。相机第一阶段包含 `moonwake_bringup`、`moonwake_camera` 和 `moonwake_perception`。
+下表列出自有模块的职责规划。当前相机链路由 `moonwake_bringup`、`moonwake_camera`、`moonwake_perception` 和 `moonwake_interfaces` 组成。
 
 | Package | 职责 |
 | --- | --- |
 | `moonwake_interfaces` | 自定义 Message、Service、Action 与接口兼容约定 |
-| `moonwake_camera` | 视频文件发布和 RGB-D 采集、回放的检查工具 |
-| `moonwake_perception` | 目标检测、跟踪与视觉测量 |
+| `moonwake_camera` | 图片、视频发布和 RGB-D 采集、回放的检查工具 |
+| `moonwake_perception` | 浮漂 ONNX 推理、ROI 颜色过滤及调试图发布 |
 | `moonwake_localization` | 定位观测与位姿估计 |
 | `moonwake_fusion` | 当融合实现需要独立维护时，承载 GNSS、IMU、视觉等多传感器状态估计 |
 | `moonwake_planning` | 任务与路径规划 |
@@ -86,14 +89,59 @@ git switch main
 git fetch upstream
 git merge --ff-only upstream/main
 git push origin main
-git switch -c feat/camera-usb-capture
+git switch -c feat/your-task
 ```
 
 不要直接在个人 Fork 的 `main` 上开发。完整的分支、Commit、PR 与 Review 规则见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## 构建与测试
+## 相机快速启动
 
-相机驱动依赖 RealSense SDK，离线推理依赖 ONNX Runtime C++。`camera.launch.py` 可选择本地视频发布或 D455 实时 RGB-D 输入。安装、构建、切换命令、标准 Topic、rosbag 回放和验证结果见 [D455 与 ONNX 第一阶段](docs/realsense_d455.md)。权重路径由 `--model` 指定，本地权重目录为 [model/](model/README.md)。
+在个人 fork 中检出已有的 `feat/camera-usb-capture` 分支。按 [环境与依赖说明](docs/realsense_d455.md#构建环境) 安装 RealSense SDK、OpenCV 和 ONNX Runtime C++，将双类权重放在 [model/best.onnx](model/README.md)。Git 忽略本地权重。以下命令从仓库根目录执行。
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --symlink-install --packages-up-to moonwake_bringup \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
+source install/setup.bash
+
+# 连接 D455，在桌面环境启动检测和图像查看器
+ros2 launch moonwake_bringup camera.launch.py \
+  source:=d455 model_path:="$PWD/model/best.onnx" use_rqt:=true
+```
+
+无图形桌面时省略 `use_rqt:=true`。仅采集图像时省略 `model_path`。切换输入源前先停止当前 launch，各模式共用同一个检测节点。
+
+| `source` | 输入 | 其他启动参数 |
+| --- | --- | --- |
+| `d455`（默认） | 官方驱动发布彩色图、配准深度和内参 | 可用 `serial_no` 指定设备 |
+| `image` | 循环发布单张图片 | `image_path:=/path/to/frame.jpg image_fps:=1.0` |
+| `video` | 本地视频 | `video_path:=/path/to/test.mp4 video_loop:=true` |
+| `external` | 其他发布节点或 rosbag | 指定 `model_path`，用 `image_topic` 选择已有彩色图话题 |
+
+### 查看检测结果
+
+在 rqt 下拉菜单中选择图像话题。绿框和白框标出通过过滤的浮漂，红框标出被过滤的候选目标。掩膜只显示对应类别候选框内的分割结果。
+
+| 默认话题 | 内容 |
+| --- | --- |
+| `/sensors/camera/image_raw` | 原始彩色图 |
+| `/sensors/camera/aligned_depth/image_raw` | 配准到彩色图的深度图，D455 输出单位为毫米 |
+| `/sensors/camera/camera_info` | 彩色相机内参 |
+| `/perception/buoy_detections` | 浮漂类别、置信度、原图左上角坐标和宽高，未检出时发布空数组 |
+| `/perception/debug/image` | 检测框、类别、置信度和处理帧率 |
+| `/perception/debug/green_mask`、`/perception/debug/white_mask` | 绿色和白色浮漂的二值掩膜 |
+
+另开终端查看检测消息，或在 D455 模式下单独启动 RGB-D 同步检查。
+
+```bash
+source install/setup.bash
+ros2 topic echo /perception/buoy_detections --once
+ros2 run moonwake_camera rgbd_preflight --ros-args -r __ns:=/sensors/camera
+```
+
+### 验证情况
+
+已完成六个包的 Humble 构建、合成 RGB-D 录包回放、图片与视频检测、外部话题输入及 D455 真机联调。一次 12 秒真机采样中，960×960 模型在 CPU 上输出约 **3.44 帧/秒**，独立 RGB-D 检查节点在相邻时段的同步速率约为 29 帧/秒。部分帧中心区域没有有效深度。详见 [过滤参数、录包命令与验证记录](docs/realsense_d455.md)。
 
 ## 版本与验证含义
 

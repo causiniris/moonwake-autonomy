@@ -4,13 +4,15 @@
   <version>0.1.0</version>
   <description>Moonwake ROS 2 launch and sensor configuration.</description>
   <maintainer email="2931667067@qq.com">causiniris</maintainer>
-  <!-- The repository has not yet selected a license. -->
+  <!-- 本仓库尚未选定许可证。 -->
   <license>LicenseRef-Unspecified</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>moonwake_camera</exec_depend>
+  <exec_depend>moonwake_perception</exec_depend>
   <exec_depend>realsense2_camera</exec_depend>
+  <exec_depend>rqt_image_view</exec_depend>
   <export>
     <build_type>ament_cmake</build_type>
   </export>

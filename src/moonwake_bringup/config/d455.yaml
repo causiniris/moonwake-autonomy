@@ -4,12 +4,15 @@
     _device_type: D455
     enable_color: true
     enable_depth: true
+    # 同步彩色帧和深度帧，将深度图配准到彩色图像的像素网格
     enable_sync: true
     align_depth.enable: true
+    # 采集规格按宽度、高度、每秒帧数排列
     rgb_camera.color_profile: "640x480x30"
     rgb_camera.color_format: RGB8
     color_qos: SENSOR_DATA
     color_info_qos: SENSOR_DATA
+    # 这里配置原始深度分辨率，配准后的深度图与彩色图同尺寸
     depth_module.depth_profile: "848x480x30"
     depth_module.depth_format: Z16
     depth_qos: SENSOR_DATA
